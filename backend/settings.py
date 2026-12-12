@@ -1,6 +1,7 @@
 """Centralized runtime configuration."""
 import os
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -63,6 +64,9 @@ EMBEDDING_MODEL = env("EMBEDDING_MODEL", "BAAI/bge-m3")
 EMBEDDING_DEVICE = env("EMBEDDING_DEVICE", "cpu")
 EMBEDDING_DIM = env_int("EMBEDDING_DIM", 1024)
 EMBEDDING_BATCH_SIZE = env_int("EMBEDDING_BATCH_SIZE", 16)
+# 置为 true 时，嵌入模型只从本地缓存加载，绝不联网下载。
+# 先运行 `python backend/preload_embedding_model.py` 一次性下载完成后再开启。
+EMBEDDING_LOCAL_FILES_ONLY = env_bool("EMBEDDING_LOCAL_FILES_ONLY", False)
 BM25_STATE_PATH = env("BM25_STATE_PATH")
 MILVUS_DENSE_DIM = env_int("MILVUS_DENSE_DIM", EMBEDDING_DIM)
 
@@ -75,7 +79,7 @@ OPENCLI_SESSION = env("OPENCLI_SESSION", "lcagent")
 OPENCLI_TIMEOUT = env_int("OPENCLI_TIMEOUT", 75)
 OPENCLI_OUTPUT_MAX_CHARS = env_int("OPENCLI_OUTPUT_MAX_CHARS", 12000)
 
-BACKEND_TMP_DIR = env_path("BACKEND_TMP_DIR", PROJECT_ROOT / "backend" / "tmp")
+BACKEND_TMP_DIR = env_path("BACKEND_TMP_DIR", PROJECT_ROOT / "agent_workspace" / "sessions")
 AGENT_SKILLS_DIR = env_path(
     "AGENT_SKILLS_DIR",
     PROJECT_ROOT / "agent_workspace" / "skills",
@@ -89,3 +93,27 @@ LOCAL_RUN_TIMEOUT = env_int("LOCAL_RUN_TIMEOUT", 120)
 LOCAL_RUN_OUTPUT_MAX_CHARS = env_int("LOCAL_RUN_OUTPUT_MAX_CHARS", 20000)
 LOCAL_RUN_COMMAND_MAX_CHARS = env_int("LOCAL_RUN_COMMAND_MAX_CHARS", 8000)
 AGENT_TOOL_CALL_LIMIT = max(1, env_int("AGENT_TOOL_CALL_LIMIT", 250))
+
+# ===== Plan-and-Execute（规划 → 执行 → 反省）=====
+# 是否启用“先拆解为子任务，再逐步执行，并结合实际结果反省调整计划”的任务模式。
+# 简单问答仍走单次直答路径，不会额外产生规划调用。
+PLAN_EXECUTE_ENABLED = env_bool("PLAN_EXECUTE_ENABLED", True)
+# 规划器最多拆解出的子任务数量；也是单轮实际执行的步数上限。
+PLAN_EXECUTE_MAX_STEPS = max(1, env_int("PLAN_EXECUTE_MAX_STEPS", 6))
+# 反省时注入“上一步结果”的字符上限，避免上下文过长。
+PLAN_EXECUTE_RESULT_MAX_CHARS = max(200, env_int("PLAN_EXECUTE_RESULT_MAX_CHARS", 3000))
+WORKFLOW_CHECKPOINT_PATH = env_path(
+    "WORKFLOW_CHECKPOINT_PATH",
+    PROJECT_ROOT / "data" / "workflow_checkpoints.sqlite",
+)
+WORKFLOW_MAX_RETRIES = max(0, env_int("WORKFLOW_MAX_RETRIES", 4))
+
+# ===== mem0 长期记忆（本地持久化）=====
+# 是否启用 mem0 长期记忆。关闭后 Agent 不再检索/写入记忆，记忆接口仍可用。
+MEMORY_ENABLED = env_bool("MEMORY_ENABLED", True)
+# 本地记忆数据目录（Qdrant 向量库 + SQLite 历史库）。相对路径基于项目根。
+MEM0_DIR = env_path("MEM0_DIR", PROJECT_ROOT / "data" / "mem0")
+# 用于 mem0 事实抽取/检索重排的对话模型（默认复用主聊天模型）。
+MEM0_MODEL = env("MEM0_MODEL", CHAT_MODEL)
+# 每次对话注入上下文的记忆条数上限。
+MEM0_TOP_K = max(1, env_int("MEM0_TOP_K", 5))

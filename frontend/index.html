@@ -3,11 +3,17 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>NebulaNest Agent Console</title>
-  <link rel="stylesheet" href="style.css">
+  <meta name="theme-color" content="#122b22">
+  <title>Agent Console</title>
+  <link rel="icon" type="image/png" href="assets/agent-console-logo.png">
+  <link rel="stylesheet" href="style.css?v=approval-1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github-dark.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/marked@4.3.0/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js"></script>
   <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
 </head>
@@ -15,33 +21,46 @@
   <div id="app" class="shell">
     <aside class="rail">
       <div class="brand">
-        <div class="brand-mark">NN</div>
-        <div>
-          <h1>NebulaNest</h1>
-          <p>Agent Console</p>
+        <img class="brand-mark" src="assets/agent-console-logo.png" alt="Agent Console">
+        <div class="brand-copy">
+          <h1>Agent Console</h1>
+          <small>Local Intelligence</small>
         </div>
       </div>
 
+      <button class="new-chat" type="button" :disabled="isLoading" @click="handleNewChat">
+        <i class="fas fa-plus"></i><span>新建会话</span>
+      </button>
+
+      <p class="nav-label">工作空间</p>
       <nav class="nav-list" aria-label="主导航">
-        <button :class="{active: activeView === 'chat'}" @click="switchView('chat')" title="对话" aria-label="打开对话">
+        <button :class="{active: activeView === 'chat'}" :aria-current="activeView === 'chat' ? 'page' : null" @click="switchView('chat')" title="对话" aria-label="打开对话">
           <i class="fas fa-comments"></i><span>对话</span>
         </button>
-        <button :class="{active: activeView === 'knowledge'}" @click="switchView('knowledge')" title="知识库" aria-label="打开知识库">
-          <i class="fas fa-folder-tree"></i><span>知识库</span>
+        <button :class="{active: activeView === 'tasks'}" :aria-current="activeView === 'tasks' ? 'page' : null" @click="switchView('tasks')" title="任务中心" aria-label="打开任务中心">
+          <i class="fas fa-list-check"></i><span>任务中心</span>
         </button>
-        <button :class="{active: activeView === 'config'}" @click="switchView('config')" title="运行配置" aria-label="打开运行配置">
+        <button :class="{active: activeView === 'knowledge'}" :aria-current="activeView === 'knowledge' ? 'page' : null" @click="switchView('knowledge')" title="知识库" aria-label="打开知识库">
+          <i class="fas fa-folder-tree"></i><span>知识库</span><b v-if="documents.length" class="nav-badge">{{ documents.length }}</b>
+        </button>
+        <button :class="{active: activeView === 'config'}" :aria-current="activeView === 'config' ? 'page' : null" @click="switchView('config')" title="运行配置" aria-label="打开运行配置">
           <i class="fas fa-sliders"></i><span>配置中心</span>
         </button>
+        <button :class="{active: activeView === 'memory'}" :aria-current="activeView === 'memory' ? 'page' : null" @click="switchView('memory')" title="长期记忆" aria-label="打开长期记忆">
+          <i class="fas fa-brain"></i><span>长期记忆</span><b v-if="memories.length" class="nav-badge">{{ memories.length }}</b>
+        </button>
         <button :class="{active: showHistorySidebar}" @click="handleHistory" title="历史" aria-label="打开历史会话">
-          <i class="fas fa-clock-rotate-left"></i><span>历史</span>
+          <i class="fas fa-clock-rotate-left"></i><span>历史会话</span>
         </button>
       </nav>
 
       <div class="rail-actions">
-        <button class="secondary-action" @click="handleNewChat">
-          <i class="fas fa-plus"></i><span>新会话</span>
-        </button>
-        <button class="danger-action" @click="handleClearChat">
+        <div class="runtime-card">
+          <div class="runtime-head"><span>本地运行时</span><i class="runtime-dot" aria-hidden="true"></i></div>
+          <strong>Agent Runtime</strong>
+          <small>流式连接 · 隐私优先</small>
+        </div>
+        <button class="danger-action" :disabled="isLoading || deletingSessionId !== null" @click="handleClearChat">
           <i class="fas fa-trash"></i><span>清空当前</span>
         </button>
       </div>
@@ -49,25 +68,67 @@
 
     <main class="workspace">
       <header class="topbar">
-        <div>
-          <p class="eyebrow">{{ viewTitle.eyebrow }}</p>
+        <div class="title-block">
           <h2>{{ viewTitle.title }}</h2>
+          <p class="eyebrow">{{ viewTitle.eyebrow }}</p>
         </div>
         <div class="topbar-status">
           <span class="status-pill"><i class="fas fa-circle"></i> SSE 在线</span>
           <span class="session-pill" :title="sessionId">{{ sessionId }}</span>
+          <button class="topbar-icon" type="button" title="历史会话" aria-label="打开历史会话" @click="handleHistory"><i class="fas fa-clock-rotate-left"></i></button>
+          <button class="topbar-icon" type="button" title="新建会话" aria-label="新建会话" :disabled="isLoading" @click="handleNewChat"><i class="fas fa-plus"></i></button>
         </div>
       </header>
 
       <section v-show="activeView === 'chat'" class="chat-layout">
+        <div class="workspace-controls" aria-label="运行目录与权限">
+          <button type="button" class="secondary-action inline" :disabled="activePermissionMode === 'sandbox' || isLoading || sessionResourcesLoading || sessionResourcesSaving" @click="openFolderPicker"><i class="fas fa-folder-open"></i>选择文件夹</button>
+          <span class="workspace-path" :title="activeWorkspaceDir || '使用独立会话目录'">{{ activeWorkspaceDir || '不选文件夹运行' }}</span>
+          <button v-if="activeWorkspaceDir" type="button" class="secondary-action inline" :disabled="isLoading || sessionResourcesLoading || sessionResourcesSaving" @click="setWorkspaceFolder(null)">不选文件夹运行</button>
+          <span class="workspace-permission">{{ activePermissionMode === 'sandbox' ? 'Docker 沙箱' : activePermissionMode === 'restricted' ? '受限权限' : '宽松权限' }}</span>
+          <button type="button" class="secondary-action inline" aria-label="验收条件" :aria-expanded="checksOpen" aria-controls="check-editor" @click="checksOpen = !checksOpen">
+            <i class="fas fa-clipboard-check" aria-hidden="true"></i>验收条件<span v-if="checkDrafts.length">({{ checkDrafts.length }})</span>
+          </button>
+          <fieldset v-if="checksOpen" id="check-editor" class="check-editor" :disabled="isLoading">
+            <legend>本次交付验收</legend>
+            <div v-for="(draft, idx) in checkDrafts" :key="draft.id" class="check-editor-row">
+              <select v-model="draft.kind" aria-label="验收类型">
+                <option value="file_exists">文件可读取</option><option value="file_nonempty">文件非空</option>
+                <option value="table_columns">表格包含列</option><option value="table_data">表格数据校验</option>
+                <option value="test_exit_code">测试退出码为 0</option>
+              </select>
+              <input v-model="draft.target" :aria-label="draft.kind === 'test_exit_code' ? '测试命令' : '交付文件路径'"
+                :placeholder="draft.kind === 'test_exit_code' ? '例如 pytest tests/test_report.py' : 'deliverables 内的相对路径'">
+              <input v-if="draft.kind.startsWith('table_')" v-model="draft.columns" aria-label="指定列名"
+                :placeholder="draft.kind === 'table_data' ? '非空列，用逗号分隔' : '列名，用逗号分隔'">
+              <template v-if="draft.kind === 'table_data'">
+                <label class="min-rows">最少行数 <input type="number" min="1" max="100000" step="1" v-model.number="draft.minRows" placeholder="1"></label>
+                <input v-model="draft.uniqueBy" aria-label="唯一列" placeholder="唯一列名（选填）">
+              </template>
+              <button type="button" class="secondary-action inline" aria-label="移除验收条件" @click="checkDrafts.splice(idx, 1)">移除</button>
+            </div>
+            <button type="button" class="secondary-action inline" @click="checkDrafts.push({id: createId(), kind: 'file_exists', target: '', columns: ''})">添加条件</button>
+          </fieldset>
+        </div>
         <div class="chat-stream" ref="chatContainer" :aria-busy="isLoading">
           <div v-if="messages.length === 0" class="empty-state">
             <i class="fas fa-compass"></i>
             <h3>从一个问题开始</h3>
             <p>支持主 Agent 委派、小 Agent 按需调用、RAG 过程追踪和会话状态恢复。</p>
+            <div class="empty-suggestions">
+              <button type="button" @click="useSuggestion('帮我总结一下知识库里最新文档的要点')">
+                <i class="fas fa-file-lines"></i><span>总结知识库最新文档的要点</span>
+              </button>
+              <button type="button" @click="useSuggestion('你现在可以调用哪些工具和技能？')">
+                <i class="fas fa-wand-magic-sparkles"></i><span>看看你能调用哪些工具和技能</span>
+              </button>
+              <button type="button" @click="useSuggestion('帮我把会议纪要整理成一份 Markdown 文档并导出')">
+                <i class="fas fa-box-archive"></i><span>整理一份 Markdown 文档并导出文件</span>
+              </button>
+            </div>
             <div class="empty-actions">
-              <button @click="switchView('knowledge')" type="button">检查知识库</button>
-              <button @click="switchView('config')" type="button">配置工具</button>
+              <button @click="switchView('knowledge')" type="button"><i class="fas fa-folder-tree"></i>检查知识库</button>
+              <button @click="switchView('config')" type="button"><i class="fas fa-sliders"></i>配置工具</button>
             </div>
           </div>
 
@@ -94,36 +155,111 @@
             </div>
 
             <aside
+              v-if="!msg.isUser && hasPlan(msg)"
+              class="plan-panel"
+              aria-label="任务计划"
+            >
+              <div class="plan-heading">
+                <span class="plan-icon"><i class="fas fa-list-check"></i></span>
+                <strong>执行计划</strong>
+                <span
+                  v-if="msg.workflow && msg.workflow.run_status"
+                  :class="['workflow-badge', msg.workflow.run_status]"
+                >{{ workflowStatusLabel(msg.workflow.run_status) }}</span>
+                <small>{{ planStepStats(msg) }}</small>
+              </div>
+              <ol class="plan-list">
+                <li
+                  v-for="(step, pIdx) in planSteps(msg)"
+                  :key="step.id || pIdx"
+                  :class="['plan-step', step.status]"
+                  :title="planStatusLabel(step.status)"
+                >
+                  <span :class="['plan-status', step.status]"><i :class="planStatusIcon(step.status)"></i></span>
+                  <div class="plan-copy">
+                    <b>{{ step.title }}</b>
+                    <small v-if="step.detail">{{ step.detail }}</small>
+                    <small v-if="step.result" class="plan-result">{{ step.result }}</small>
+                    <check-results :checks="step.acceptance_checks" :results="step.check_results"></check-results>
+                  </div>
+                </li>
+              </ol>
+              <div
+                v-if="msg.workflow && msg.workflow.run_status === 'waiting_user'"
+                class="workflow-recovery"
+              >
+                <p>{{ (msg.workflow.last_error && msg.workflow.last_error.message) || '当前步骤未通过验证，请选择后续操作。' }}</p>
+                <recovery-actions :state="msg.workflow" :busy="isLoading || !!taskActionId"
+                  @recover="recoverWorkflow({...msg.workflow, steps: planSteps(msg)}, $event)"></recovery-actions>
+              </div>
+              <div v-if="planReflections(msg).length" class="plan-reflections">
+                <div v-for="(refl, rIdx) in planReflections(msg)" :key="rIdx" class="plan-reflection">
+                  <i class="fas fa-rotate"></i>
+                  <span>{{ refl.reason || (refl.decision === 'complete' ? '目标已达成，结束执行' : refl.decision === 'stop' ? '遇到阻塞，停止执行' : '继续执行') }}</span>
+                </div>
+              </div>
+            </aside>
+
+            <aside
               v-if="!msg.isUser && toolCallGroups(msg).length"
               class="tool-activity-bubble"
               aria-label="工具调用"
-              aria-live="polite"
             >
               <div class="tool-call-heading">
                 <span class="tool-activity-icon"><i class="fas fa-wand-magic-sparkles"></i></span>
                 <strong>执行活动</strong>
                 <small>{{ toolCallGroups(msg).length }} 次工具调用</small>
               </div>
-              <div class="tool-call-list">
-                <details v-for="(call, cIdx) in toolCallGroups(msg)" :key="call.callId" class="tool-call-card" :open="call.status === 'running'">
-                  <summary>
+              <div
+                class="tool-call-list"
+                :data-tool-message-id="msg.id || index"
+                role="log"
+                aria-live="polite"
+                aria-relevant="additions text"
+              >
+                <article v-for="(call, cIdx) in toolCallGroups(msg)" :key="call.callId" :class="['tool-call-card', call.status]">
+                  <header>
                     <span :class="['tool-call-status', call.status]"><i :class="call.statusIcon"></i></span>
                     <strong>{{ call.toolName }}</strong>
                     <small>#{{ cIdx + 1 }} · {{ call.statusLabel }}</small>
-                    <i class="fas fa-chevron-down tool-call-chevron" aria-hidden="true"></i>
-                  </summary>
-                  <div v-if="call.detail" class="tool-call-detail">{{ call.detail }}</div>
-                  <pre v-if="call.result" class="step-result">{{ call.result }}</pre>
-                </details>
+                  </header>
+                  <div class="tool-call-exchange">
+                    <div class="tool-call-payload request">
+                      <span><i class="fas fa-arrow-up-right-from-square"></i>参数</span>
+                      <pre>{{ call.request || '无参数' }}</pre>
+                    </div>
+                    <div
+                      v-if="call.hasResult"
+                      :class="['tool-call-payload', 'response', { error: call.status === 'error', limit: call.status === 'limit' }]"
+                    >
+                      <span>
+                        <i :class="call.status === 'error' ? 'fas fa-triangle-exclamation' : (call.status === 'limit' ? 'fas fa-ban' : 'fas fa-arrow-turn-down')"></i>
+                        {{ call.status === 'error' ? '失败原因' : (call.status === 'limit' ? '限制信息' : '结果') }}
+                      </span>
+                      <pre>{{ call.result || (call.status === 'error' ? '工具执行失败，未返回错误详情' : '无返回内容') }}</pre>
+                    </div>
+                    <div v-else class="tool-call-pending">
+                      <i class="fas fa-ellipsis fa-fade"></i>等待工具返回
+                    </div>
+                  </div>
+                </article>
               </div>
             </aside>
 
             <div v-if="msg.isUser || msg.text" class="message-bubble" v-html="msg.isUser ? escapeHtml(msg.text) : parseMarkdown(msg.text)"></div>
+            <aside v-if="msg.acceptance" class="plan-panel" aria-label="交付验收">
+              <div class="plan-heading"><strong>{{ msg.acceptance.kind === 'goal' ? 'Goal 验收' : '交付验收' }}</strong>
+                <span class="workflow-badge">{{ workflowStatusLabel(msg.acceptance.status) }}</span></div>
+              <check-results :results="msg.acceptance.check_results"></check-results>
+              <div v-if="msg.acceptance.status === 'waiting_user' && (msg.acceptance.kind !== 'goal' || msg === latestGoalCard)" class="workflow-actions">
+                <button type="button" :disabled="isLoading" @click="retryAcceptance(msg.acceptance)">重新执行并验收</button>
+              </div>
+            </aside>
 
             <div v-if="!msg.isUser && msg.artifacts && msg.artifacts.length" class="artifact-panel">
               <div class="artifact-title">
                 <i class="fas fa-box-archive"></i>
-                <strong>本次会话生成的文件</strong>
+                <strong>{{ msg.workflow ? '本次任务交付的文件' : '本次会话生成的文件' }}</strong>
               </div>
               <div class="artifact-list">
                 <a
@@ -144,6 +280,10 @@
               </div>
             </div>
 
+            <run-metrics v-if="!msg.isUser && msg.metrics" :stats="msg.metrics" :steps="msg.plan?.steps"></run-metrics>
+            <p v-if="msg.ragTrace?.retrieval_mode === 'failed'" class="task-error" role="status">知识库暂不可用，本轮无法核实引用。</p>
+            <p v-else-if="msg.ragTrace?.retrieval_mode === 'partial'" class="muted-row">部分检索失败，仅展示可用结果。</p>
+            <p v-else-if="msg.ragTrace?.retrieval_mode?.endsWith('_empty')" class="muted-row">知识库未找到相关片段。</p>
             <details v-if="!msg.isUser && sourceChunks(msg).length" class="trace-panel">
               <summary>检索与调用轨迹</summary>
               <div class="trace-grid">
@@ -152,7 +292,8 @@
                 <span>评分模型</span><b>{{ msg.ragTrace.grade_model || '-' }}</b>
                 <span>评分路由</span><b>{{ msg.ragTrace.grade_score || '-' }} / {{ msg.ragTrace.grade_route || '-' }}</b>
                 <span>重排模型</span><b>{{ msg.ragTrace.rerank_model || (msg.ragTrace.rerank_enabled ? '已配置' : '未启用') }}</b>
-                <span>重排状态</span><b>{{ msg.ragTrace.rerank_applied ? '已应用' : '未应用' }}{{ msg.ragTrace.rerank_error ? ` / ${msg.ragTrace.rerank_error}` : '' }}</b>
+                <span>重排状态</span><b>{{ msg.ragTrace.rerank_applied ? '已应用' : msg.ragTrace.rerank_attempted ? '已回退' : '未应用' }}{{ msg.ragTrace.rerank_error ? ` / ${msg.ragTrace.rerank_error}` : '' }}</b>
+                <template v-if="msg.ragTrace.sparse_version"><span>稀疏索引</span><b>v{{ msg.ragTrace.sparse_version }}</b></template>
                 <span>候选数</span><b>{{ msg.ragTrace.candidate_count || '-' }} / {{ msg.ragTrace.candidate_k || '-' }}</b>
                 <span>叶子层级</span><b>{{ msg.ragTrace.leaf_retrieve_level || '-' }}</b>
                 <span>Auto-merge</span><b>{{ msg.ragTrace.auto_merge_applied ? '已应用' : '未应用' }}{{ msg.ragTrace.auto_merge_replaced_chunks ? ` / ${msg.ragTrace.auto_merge_replaced_chunks}` : '' }}</b>
@@ -178,15 +319,72 @@
             ref="textarea"
             rows="1"
             aria-label="消息输入"
-            placeholder="输入消息，Enter 发送，Shift + Enter 换行"
+            title="Enter 发送，Shift + Enter 换行"
+            placeholder="输入消息…"
             @keydown="handleKeyDown"
             @compositionstart="isComposing = true"
             @compositionend="isComposing = false"
             @input="autoResize"
           ></textarea>
           <button v-if="isLoading" type="button" class="stop" title="终止" aria-label="终止回答" @click="handleStop"><i class="fas fa-stop"></i></button>
-          <button v-else type="submit" title="发送" aria-label="发送消息" :disabled="!userInput.trim()"><i class="fas fa-paper-plane"></i></button>
+          <button v-else type="submit" title="发送" aria-label="发送消息" :disabled="!userInput.trim() || sessionResourcesLoading || sessionResourcesSaving"><i class="fas fa-paper-plane"></i></button>
         </form>
+      </section>
+
+      <section v-if="activeView === 'tasks'" :class="['panel-view', 'task-center', {selected: taskRunId}]">
+        <div class="task-index">
+          <header class="section-head"><h3>各会话的工作流</h3>
+            <button class="secondary-action inline" type="button" :disabled="taskListLoading" @click="refreshTasks">刷新</button>
+          </header>
+          <p v-if="taskListError" role="alert">任务加载失败 · {{ taskListError }}</p>
+          <p v-else-if="!taskRuns.length" class="muted-row">{{ taskListLoading ? '正在读取任务…' : '暂无工作流任务' }}</p>
+          <section v-for="group in taskGroups" :key="group.label" class="task-group">
+            <h4>{{ group.label }} <small>{{ group.rows.length }}</small></h4>
+            <button v-for="run in group.rows" :key="run.run_id" type="button" class="task-row" :aria-pressed="taskRunId === run.run_id" @click="selectTask(run.run_id)">
+              <strong>{{ run.request || run.run_id }}</strong>
+              <span><b :class="['workflow-badge', run.run_status]">{{ taskStatus(run) }}</b>{{ run.current_step_title }}</span>
+              <small>{{ run.session_id }} · {{ new Date(run.updated_at).toLocaleString() }}</small>
+            </button>
+          </section>
+        </div>
+        <article class="task-detail" aria-label="任务详情" :aria-busy="taskDetailLoading">
+          <button v-if="taskRunId" class="secondary-action inline task-back" @click="selectTask('')">返回任务列表</button>
+          <p v-if="taskDetailError" role="alert">{{ taskDetailError }} <button class="secondary-action inline" @click="selectTask(taskRunId)">重新加载</button></p>
+          <p v-else-if="!taskState" class="muted-row">{{ taskDetailLoading ? '正在读取检查点…' : '选择任务查看步骤和交付文件。' }}</p>
+          <template v-if="taskState && !taskDetailError">
+            <header><span :class="['workflow-badge', taskState.run_status]">{{ taskStatus(taskState) }}</span>
+              <h3>{{ taskState.request || taskState.objective }}</h3>
+              <button class="task-session" type="button" :disabled="isLoading" @click="loadSession(taskState.session_id)">打开所属会话 · {{ taskState.session_id }}</button>
+            </header>
+            <button v-if="taskState.parent_run_id" type="button" class="task-session" @click="selectTask(taskState.parent_run_id)">查看分叉来源 · {{ taskState.parent_run_id.slice(0, 8) }}</button>
+            <run-metrics v-if="taskState.metrics?.node_count" :stats="taskState.metrics" :steps="taskState.steps" expanded></run-metrics>
+            <section v-if="taskState.resumable || currentTaskStep" class="task-recovery">
+              <h4>{{ taskState.resumable ? '恢复位置' : '当前步骤' }}</h4>
+              <p>{{ currentTaskStep?.title || checkpointLabel(taskState) }}</p>
+              <p v-if="taskState.last_error" class="task-error">{{ taskState.last_error.message }}</p>
+              <recovery-actions v-if="taskState.resumable" :state="taskState" :busy="!!taskActionId || (isLoading && sessionId === taskState.session_id)" @recover="recoverWorkflow(taskState, $event)"></recovery-actions>
+              <small v-if="taskActionId === taskState.run_id" role="status">正在恢复执行…</small>
+            </section>
+            <section><h4>执行步骤</h4>
+              <p v-if="!taskState.steps.length" class="muted-row">正在生成计划</p>
+              <ol class="task-steps"><li v-for="s in taskState.steps" :key="s.id"><div>
+                <strong>{{ s.title }}</strong> <small>{{ planStatusLabel(s.status) }}</small>
+                <check-results :results="s.check_results" :checks="s.acceptance_checks"></check-results>
+              </div></li></ol>
+            </section>
+            <section><h4>已交付文件 <small>{{ taskState.artifacts?.length || 0 }}</small></h4>
+              <p v-if="!taskState.artifacts?.length" class="muted-row">暂无已提交的文件</p>
+              <a v-for="f in taskState.artifacts" :key="f.path" class="task-file" :href="f.download_url" :download="f.name">
+                <i class="fas fa-download"></i>{{ f.path }} <small>{{ formatFileSize(f.size) }}</small></a>
+            </section>
+            <details class="task-checkpoints"><summary>检查点记录 <small>{{ taskHistory.length }}</small></summary>
+              <ol><li v-for="cp in taskHistory" :key="cp.checkpoint_id">
+                <span>{{ cp.checkpoint_id === taskState.checkpoint_id ? '当前检查点' : '#' + cp.sequence }}</span>
+                <div><strong>{{ checkpointLabel(cp) }}</strong><small>{{ cp.step_title }} · {{ new Date(cp.created_at).toLocaleString() }}</small></div>
+              </li></ol>
+            </details>
+          </template>
+        </article>
       </section>
 
       <section v-show="activeView === 'knowledge'" class="panel-view">
@@ -225,6 +423,53 @@
         </div>
       </section>
 
+      <section v-show="activeView === 'memory'" class="panel-view memory-view">
+        <div class="section-head">
+          <div>
+            <h3>长期记忆</h3>
+            <p>按当前会话配置读取用户、项目或会话记忆。自动保存的新记忆写入配置指定的范围。</p>
+          </div>
+          <button class="secondary-action inline" @click="loadMemories"><i class="fas fa-rotate"></i>刷新</button>
+        </div>
+
+        <label class="memory-scope-selector">查看范围
+          <select v-model="memoryScope" @change="loadMemories">
+            <option v-for="scope in sessionResources.memory_read_scopes" :key="scope" :value="scope">{{ scope === 'user' ? '用户' : scope === 'project' ? '项目' : '当前会话' }}</option>
+          </select>
+        </label>
+        <div class="memory-composer">
+          <textarea v-model="memoryForm.memory" rows="2" placeholder="手动添加当前范围的事实或偏好"></textarea>
+          <div class="memory-composer-actions">
+            <label class="check-line"><input v-model="memoryForm.infer" type="checkbox"> 由 LLM 抽取为结构化记忆（否则原文照存）</label>
+            <button class="primary-action" :disabled="!memoryForm.memory.trim() || memoriesAdding" @click="addMemory">
+              <i class="fas fa-plus"></i>{{ memoriesAdding ? '添加中' : '添加记忆' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="memory-list">
+          <div v-if="memoriesLoading" class="skeleton-stack" aria-label="正在加载记忆"><span></span><span></span><span></span></div>
+          <div v-else-if="memories.length === 0" class="muted-row">该范围暂无记忆，可以手动添加。</div>
+          <article v-for="mem in memories" :key="mem.id" class="memory-row">
+            <div class="memory-row-main">
+              <p>{{ mem.memory }}</p>
+              <small v-if="mem.metadata && mem.metadata.type">{{ memoryTypeLabel(mem.metadata.type) }}</small>
+              <small v-if="mem.updated_at">{{ new Date(mem.updated_at).toLocaleString() }}</small>
+            </div>
+            <div class="memory-row-actions">
+              <button class="icon-edit" @click="editMemory(mem)" title="编辑"><i class="fas fa-pen"></i></button>
+              <button class="icon-danger" @click="deleteMemory(mem.id)" title="删除"><i class="fas fa-trash"></i></button>
+            </div>
+          </article>
+        </div>
+
+        <div v-if="memories.length" class="memory-footer">
+          <button v-if="memoriesHasMore && memoryLimit < 10000" class="secondary-action inline" :disabled="memoriesLoading" @click="loadMoreMemories">加载更多记忆</button>
+          <span v-else-if="memoriesHasMore" class="muted-row">已达到 10000 条显示上限</span>
+          <button class="danger-action" @click="clearAllMemories"><i class="fas fa-trash"></i>清空当前范围记忆</button>
+        </div>
+      </section>
+
       <section v-show="activeView === 'config'" class="panel-view config-view">
         <div class="section-head">
           <div>
@@ -242,6 +487,29 @@
           <article><small>Skills</small><strong>{{ (runtimeConfig.skills || []).length }}</strong></article>
           <article><small>最近解析</small><strong class="config-time">{{ runtimeConfig.discovery && runtimeConfig.discovery.updated_at ? new Date(runtimeConfig.discovery.updated_at).toLocaleString() : '尚未解析' }}</strong></article>
         </div>
+
+        <section class="config-card session-resource-card">
+          <header><div><h4>当前会话资源：{{ sessionId }}</h4><p>选择本会话可加载的 Skill，以及记忆的读取和写入范围。初始配置将新记忆写入本会话。</p></div></header>
+          <form class="config-form" @submit.prevent="saveSessionResources" v-if="!sessionResourcesLoading">
+            <fieldset class="session-resource-fields" :disabled="isLoading || sessionResourcesSaving">
+            <label v-if="sessionResources.permission_mode !== 'sandbox'" class="wide">运行文件夹（留空即可不选文件夹运行）<input v-model="sessionResources.workspace_dir" placeholder="例如 D:\work\my-project，或 /home/user/project"></label>
+            <label class="wide">文件与命令权限<select v-model="sessionResources.permission_mode"><option value="relaxed">宽松：本地路径访问与常规命令</option><option value="restricted">受限：工作目录内与命令白名单</option><option value="sandbox">Docker 沙箱：离线运行命令</option></select></label>
+            <p class="wide" v-if="sessionResources.permission_mode === 'sandbox'">保存后解除本地目录绑定。命令在临时副本中执行，改动随容器销毁。请用文件工具保存交付物。此模式禁用 MCP 工具。</p>
+            <label class="check-line wide"><input v-model="sessionResources.approve_local_tools" type="checkbox"> 执行命令或写入文件前逐次确认</label>
+            <p class="wide">MCP 调用和需要授权的 OpenCLI 操作始终需要人工确认，90 秒内未确认将拒绝执行。</p>
+            <label class="wide">项目 ID（启用项目记忆时填写）<input v-model="sessionResources.project_id" pattern="[A-Za-z0-9][A-Za-z0-9_.-]*" placeholder="例如 crm"></label>
+            <label class="check-line wide"><input v-model="sessionSkillSelection" type="checkbox" @change="onSessionSkillModeChange"> 为当前会话单独选择 Skills（不勾选时继承用户和项目设置）</label>
+            <div v-if="sessionSkillSelection" class="wide tool-chips">
+              <label v-for="skill in (runtimeConfig && runtimeConfig.skills || [])" :key="skill.name" class="check-line"><input v-model="sessionResources.skills" :value="skill.name" type="checkbox"> {{ skill.name }}</label>
+            </div>
+            <div class="wide"><strong>读取记忆</strong><div class="tool-chips">
+              <label v-for="scope in ['user', 'project', 'session']" :key="scope" class="check-line"><input v-model="sessionResources.memory_read_scopes" :value="scope" type="checkbox" :disabled="scope === 'project' && !sessionResources.project_id"> {{ scope }}</label>
+            </div></div>
+            <label>新记忆写入范围<select v-model="sessionResources.memory_write_scope"><option value="session">当前会话</option><option value="user">当前用户</option><option value="project" :disabled="!sessionResources.project_id">当前项目</option></select></label>
+            <button class="primary-action" type="submit">{{ sessionResourcesSaving ? '保存中' : '保存会话配置' }}</button>
+            </fieldset>
+          </form>
+        </section>
 
         <div class="config-grid">
           <section class="config-card">
@@ -291,7 +559,7 @@
         </div>
 
         <section v-if="runtimeConfig && runtimeConfig.permissions" class="config-card permission-card">
-          <header><div><h4>Bash 自动审查</h4><p>优先级固定为 deny → allow → default deny；所有决策写入 Bash audit。</p></div></header>
+          <header><div><h4>Bash 自动审查</h4><p>默认宽松权限允许常规命令、绝对路径及组合命令；受限权限使用目录限制和命令白名单。系统破坏与外部写操作仍按以下规则审查，所有决策记录到审计。</p></div></header>
           <div class="permission-columns">
             <div><strong>拒绝规则</strong><span v-for="rule in runtimeConfig.permissions.bash.deny" :key="rule.id"><b>{{ rule.id }}</b>{{ rule.description }}</span></div>
             <div><strong>需明确授权</strong><span v-for="rule in (runtimeConfig.permissions.bash.authorize || [])" :key="rule.id"><b>{{ rule.id }}</b>{{ rule.description }}</span></div>
@@ -307,22 +575,115 @@
         </header>
         <div class="history-list">
           <div v-if="sessions.length === 0" class="muted-row">暂无历史记录</div>
-          <button v-for="session in sessions" :key="session.session_id" :class="['history-row', {active: session.session_id === sessionId}]" @click="loadSession(session.session_id)">
-            <span>{{ session.session_id }}</span>
-            <small>{{ session.message_count }} 条 · {{ new Date(session.updated_at).toLocaleString() }}</small>
-          </button>
+          <div v-for="session in sessions" :key="session.session_id" :class="['history-row', {active: session.session_id === sessionId}]">
+            <button class="history-open" type="button" :disabled="isLoading" @click="loadSession(session.session_id)">
+              <span>{{ session.session_id }}</span>
+              <small v-if="session.updated_at">{{ session.message_count }} 条 · {{ new Date(session.updated_at).toLocaleString() }}</small>
+              <small v-else>尚未对话 · 已保存会话资源</small>
+            </button>
+            <button class="history-delete icon-danger" type="button" :disabled="deletingSessionId !== null || (isLoading && session.session_id === sessionId)" :aria-label="'删除会话 ' + session.session_id" @click="deleteSession(session.session_id)"><i class="fas fa-trash"></i></button>
+          </div>
         </div>
       </aside>
     </main>
 
+    <aside v-show="activeView === 'chat'" class="context-panel" aria-label="当前任务详情">
+      <header class="context-head">
+        <div>
+          <span class="context-kicker">运行上下文</span>
+          <h2>当前任务</h2>
+        </div>
+        <span :class="['context-state', { running: isLoading }]">
+          <i class="fas fa-circle"></i>{{ contextStatusText }}
+        </span>
+      </header>
+
+      <section class="context-card progress-card">
+        <div class="progress-top">
+          <div><span>任务进度</span><strong>{{ contextProgressText }}</strong></div>
+          <b>{{ contextProgressPercent }}%</b>
+        </div>
+        <div class="progress-track" role="progressbar" :aria-valuenow="contextProgressPercent" aria-valuemin="0" aria-valuemax="100">
+          <span :style="{ width: `${contextProgressPercent}%` }"></span>
+        </div>
+
+        <div v-if="contextPlanSteps.length" class="context-timeline">
+          <article v-for="(step, index) in contextPlanSteps" :key="step.id || index" :class="['context-step', step.status]">
+            <span class="context-marker"><i :class="planStatusIcon(step.status)"></i></span>
+            <div>
+              <strong>{{ step.title }}</strong>
+              <small v-if="step.detail || step.result">{{ step.result || step.detail }}</small>
+            </div>
+          </article>
+        </div>
+        <div v-else class="context-empty">
+          <i class="fas fa-sparkles"></i>
+          <p>发送消息后，这里会汇总计划、来源和工具调用。</p>
+        </div>
+      </section>
+
+      <section v-if="contextSources.length" class="context-section">
+        <h3>引用来源</h3>
+        <div class="context-sources">
+          <article v-for="(source, index) in contextSources" :key="`${source.filename || 'source'}-${index}`">
+            <span class="source-icon"><i :class="getFileIcon(source.file_type || source.filename)"></i></span>
+            <div>
+              <strong>{{ source.filename || '未知来源' }}</strong>
+              <small>{{ formatSourceMeta(source) || '知识库片段' }}</small>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="context-section">
+        <h3>本次运行</h3>
+        <div class="context-metrics">
+          <article><span>计划步骤</span><strong>{{ contextPlanSteps.length }}</strong></article>
+          <article><span>工具调用</span><strong>{{ contextToolCount }}</strong></article>
+          <article><span>引用来源</span><strong>{{ contextSources.length }}</strong></article>
+          <article><span>运行模式</span><strong>{{ isLoading ? '实时' : '就绪' }}</strong></article>
+        </div>
+      </section>
+    </aside>
+
+    <dialog v-for="item in pendingApprovals.slice(0, 1)" :key="item.id" class="approval-dialog config-card" aria-labelledby="approval-title"
+      :ref="el => { if (el && !el.open) el.showModal() }" @cancel.prevent="item.decide(false)">
+      <header><h4 id="approval-title">确认本次工具调用</h4><span>剩余 {{ item.remaining_seconds }} 秒</span></header>
+      <strong>{{ item.tool }}</strong>
+      <p>会话 {{ item.sessionId }}<template v-if="item.step_id"> · 步骤 {{ item.step_id }}</template></p>
+      <p>{{ item.workspace || '独立会话目录' }} · {{ item.mode }}</p>
+      <pre tabindex="0" aria-label="调用参数">{{ JSON.stringify(item.arguments, null, 2) }}</pre>
+      <details><summary>参数摘要 SHA-256</summary><code>{{ item.sha256 }}</code></details>
+      <footer>
+        <button type="button" class="secondary-action inline" autofocus :disabled="item.busy" @click="item.decide(false)">拒绝</button>
+        <button type="button" class="primary-action" :disabled="item.busy" @click="item.decide(true)">仅允许本次</button>
+      </footer>
+    </dialog>
+
+    <div v-if="showFolderPicker" class="folder-picker-backdrop" @click.self="showFolderPicker = false" @keydown.esc="showFolderPicker = false">
+      <section class="folder-picker config-card" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">
+        <header><div><h4 id="folder-picker-title">选择运行文件夹</h4><p>浏览运行服务的电脑上的文件夹。选择后，文件操作会直接作用于该目录。</p></div><button type="button" class="topbar-icon" aria-label="关闭文件夹选择" @click="showFolderPicker = false"><i class="fas fa-xmark"></i></button></header>
+        <form class="folder-path-form" @submit.prevent="browseFolder()"><label for="folder-path">文件夹绝对路径</label><div><input id="folder-path" v-model="folderPathInput" placeholder="输入文件夹路径"><button type="submit" class="secondary-action inline" :disabled="folderLoading">打开</button></div></form>
+        <div v-if="folderListing" class="folder-navigation"><button v-for="root in folderListing.roots" :key="root" type="button" @click="browseFolder(root)" :disabled="folderLoading">{{ root }}</button><button type="button" :disabled="!folderListing.parent || folderLoading" @click="browseFolder(folderListing.parent)">上一级</button></div>
+        <p v-if="folderError" class="config-error" role="alert">{{ folderError }}</p>
+        <div class="folder-list" :aria-busy="folderLoading">
+          <p v-if="folderLoading">正在读取文件夹…</p>
+          <template v-else-if="folderListing"><button v-for="folder in folderListing.directories" :key="folder.path" type="button" @click="browseFolder(folder.path)"><i class="fas fa-folder"></i>{{ folder.name }}<i class="fas fa-chevron-right"></i></button><p v-if="!folderListing.directories.length">此文件夹没有子文件夹，可直接选择。</p><p v-if="folderListing.truncated">仅显示前 1000 个子文件夹，可输入完整路径打开。</p></template>
+        </div>
+        <footer><button type="button" class="secondary-action inline" :disabled="isLoading || sessionResourcesLoading || sessionResourcesSaving" @click="setWorkspaceFolder(null)">不选文件夹运行</button><button type="button" class="primary-action" :disabled="!folderListing || folderLoading || !!folderError || isLoading || sessionResourcesLoading || sessionResourcesSaving" @click="setWorkspaceFolder(folderPathInput)">{{ sessionResourcesSaving ? '保存中' : '使用此文件夹' }}</button></footer>
+      </section>
+    </div>
     <div v-if="toast" class="toast" role="status" aria-live="polite">{{ toast }}</div>
   </div>
 
-  <script src="js/app-core.js"></script>
-  <script src="js/chat.js"></script>
-  <script src="js/knowledge.js"></script>
-  <script src="js/config.js"></script>
-  <script src="js/formatters.js"></script>
-  <script src="script.js"></script>
+  <script src="js/app-core.js?v=approval-1"></script>
+  <script src="js/chat.js?v=approval-1"></script>
+  <script src="js/tasks.js?v=approval-1"></script>
+  <script src="js/knowledge.js?v=ui-refresh-1"></script>
+  <script src="js/config.js?v=ui-refresh-1"></script>
+  <script src="js/session-resources.js?v=approval-1"></script>
+  <script src="js/memory.js?v=ui-refresh-1"></script>
+  <script src="js/formatters.js?v=approval-1"></script>
+  <script src="script.js?v=ui-refresh-1"></script>
 </body>
 </html>

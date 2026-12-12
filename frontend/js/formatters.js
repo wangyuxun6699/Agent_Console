@@ -1,6 +1,9 @@
 Object.assign(window.NebulaNestApp.methods, {
   sourceChunks(msg) {
     const trace = msg.ragTrace || {};
+    if (trace.retrieval_stage === "expanded" || trace.retrieval_mode === "failed") {
+      return trace.retrieved_chunks || trace.expanded_retrieved_chunks || [];
+    }
     for (const key of ["expanded_retrieved_chunks", "initial_retrieved_chunks", "retrieved_chunks"]) {
       if (Array.isArray(trace[key]) && trace[key].length) return trace[key];
     }
@@ -49,16 +52,20 @@ Object.assign(window.NebulaNestApp.methods, {
         groups.set(callId, {
           callId,
           toolName: step.tool_name || "未知工具",
-          detail: "",
+          request: "",
           result: "",
+          hasResult: false,
           status: "running",
           statusLabel: "执行中",
           statusIcon: "fas fa-spinner fa-spin",
         });
       }
       const group = groups.get(callId);
-      if (step.detail) group.detail = step.detail;
-      if (step.result) group.result = step.result;
+      if (step.detail) group.request = step.detail.replace(/^参数\s*[:：]\s*/, "");
+      if (["result", "error", "limit"].includes(step.phase)) {
+        group.hasResult = true;
+        group.result = step.result ?? "";
+      }
       if (step.phase === "result") {
         group.status = "success";
         group.statusLabel = "已完成";
@@ -74,5 +81,61 @@ Object.assign(window.NebulaNestApp.methods, {
       }
     }
     return Array.from(groups.values());
+  },
+
+  hasPlan(msg) {
+    return !!(msg && msg.plan && Array.isArray(msg.plan.steps) && msg.plan.steps.length);
+  },
+
+  planSteps(msg) {
+    return msg && msg.plan && Array.isArray(msg.plan.steps) ? msg.plan.steps : [];
+  },
+
+  planReflections(msg) {
+    return msg && msg.plan && Array.isArray(msg.plan.reflections) ? msg.plan.reflections : [];
+  },
+
+  planStepStats(msg) {
+    const steps = this.planSteps(msg);
+    const done = steps.filter((s) => s.status === "done").length;
+    const failed = steps.filter((s) => s.status === "failed").length;
+    return done + "/" + steps.length + " 已完成" + (failed ? " · " + failed + " 失败" : "");
+  },
+
+  planStatusIcon(status) {
+    const map = {
+      pending: "fas fa-circle",
+      in_progress: "fas fa-spinner fa-spin",
+      done: "fas fa-check",
+      failed: "fas fa-xmark",
+      skipped: "fas fa-minus",
+    };
+    return map[status] || "fas fa-circle";
+  },
+
+  planStatusLabel(status) {
+    const map = {
+      pending: "待执行",
+      in_progress: "执行中",
+      done: "已完成",
+      failed: "失败",
+      skipped: "已跳过",
+    };
+    return map[status] || status;
+  },
+
+  workflowStatusLabel(status) {
+    const map = {
+      planning: "规划中",
+      running: "执行中",
+      waiting_user: "等待处理",
+      rolling_back: "回滚中",
+      failed: "已终止",
+      completed: "已完成",
+      active: "进行中",
+      fused: "已达轮次上限",
+      impossible: "无法完成",
+    };
+    return map[status] || status || "";
   },
 });

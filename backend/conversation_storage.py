@@ -1,7 +1,8 @@
 """Persistent chat session storage."""
 import json
 import os
-from datetime import datetime
+from datetime import UTC, datetime
+from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
@@ -19,7 +20,8 @@ class ConversationStorage:
     def save(self, user_id: str, session_id: str, messages: list, metadata: dict | None = None, extra_message_data: list | None = None):
         data = self._load()
         data.setdefault(user_id, {})
-        previous_messages = data.get(user_id, {}).get(session_id, {}).get("messages", [])
+        previous_session = data[user_id].get(session_id, {})
+        previous_messages = previous_session.get("messages", [])
         serialized = []
         for idx, msg in enumerate(messages):
             previous = previous_messages[idx] if idx < len(previous_messages) else {}
@@ -37,23 +39,89 @@ class ConversationStorage:
                 ),
             }
             if same_message:
-                for key in ("rag_trace", "artifacts"):
+                for key in ("rag_trace", "artifacts", "plan", "workflow", "acceptance", "metrics"):
                     if key in previous:
                         record[key] = previous[key]
             if extra_message_data and idx < len(extra_message_data):
                 extra = extra_message_data[idx] or {}
-                for key in ("rag_trace", "artifacts"):
+                for key in ("rag_trace", "artifacts", "plan", "workflow", "acceptance", "metrics"):
                     if key in extra:
                         record[key] = extra[key]
             serialized.append(record)
 
-        data[user_id][session_id] = {
+        session_record = {
             "messages": serialized,
-            "metadata": metadata or {},
+            "metadata": metadata if metadata is not None else previous_session.get("metadata", {}),
             "updated_at": datetime.now().isoformat(),
         }
-        with open(self.storage_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        if "context_summary" in previous_session:
+            session_record["context_summary"] = previous_session["context_summary"]
+        data[user_id][session_id] = session_record
+        self._write(data)
+
+    def load_context_summary(self, user_id: str, session_id: str) -> dict | None:
+        summary = self._load().get(user_id, {}).get(session_id, {}).get("context_summary")
+        return summary if isinstance(summary, dict) else None
+
+    def save_context_summary(self, user_id: str, session_id: str, summary: dict) -> None:
+        data = self._load()
+        session = data.get(user_id, {}).get(session_id)
+        if not isinstance(session, dict):
+            raise ValueError("Cannot summarize a missing conversation")
+        session["context_summary"] = summary
+        self._write(data)
+
+    def load_goal_state(self, user_id: str, session_id: str) -> dict | None:
+        session = self._load().get(user_id, {}).get(session_id, {})
+        goal = (session.get("metadata") or {}).get("goal")
+        return dict(goal) if isinstance(goal, dict) else None
+
+    def save_goal_state(self, user_id: str, session_id: str, goal: dict | None) -> None:
+        data = self._load()
+        session = data.setdefault(user_id, {}).setdefault(session_id, {
+            "messages": [], "metadata": {}, "updated_at": datetime.now(UTC).isoformat(),
+        })
+        metadata = dict(session.get("metadata") or {})
+        if goal is None:
+            metadata.pop("goal", None)
+        else:
+            metadata["goal"] = dict(goal)
+        session["metadata"] = metadata
+        session["updated_at"] = datetime.now(UTC).isoformat()
+        self._write(data)
+
+    def update_workflow_projection(
+        self,
+        user_id: str,
+        session_id: str,
+        run_id: str,
+        workflow: dict,
+    ) -> bool:
+        """Save recovery results even if the original SSE turn disconnected before its final write."""
+        data = self._load()
+        session = data.setdefault(user_id, {}).setdefault(session_id, {"metadata": {}, "messages": []})
+        messages = session["messages"]
+        record = next((m for m in reversed(messages) if (m.get("workflow") or {}).get("run_id") == run_id), None)
+        now = datetime.now(UTC).isoformat()
+        if record is None:
+            if not workflow.get("request"):
+                return False
+            messages.append({"type": "human", "content": workflow["request"], "timestamp": now})
+            record = {"type": "ai", "content": "", "timestamp": now}
+            messages.append(record)
+        record["workflow"] = workflow
+        if "artifacts" in workflow:
+            record["artifacts"] = workflow["artifacts"]
+        record["plan"] = {
+            "objective": workflow.get("objective", ""),
+            "steps": workflow.get("steps", []),
+            "reflections": (record.get("plan") or {}).get("reflections", []),
+        }
+        record["content"] = workflow.get("final_response") or (workflow.get("last_error") or {}).get("message") or record["content"]
+        record["rag_trace"] = workflow.get("rag_trace")
+        session["updated_at"] = now
+        self._write(data)
+        return True
 
     def load(self, user_id: str, session_id: str) -> list:
         data = self._load()
@@ -80,9 +148,18 @@ class ConversationStorage:
         del data[user_id][session_id]
         if not data[user_id]:
             del data[user_id]
-        with open(self.storage_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        self._write(data)
         return True
+
+    def _write(self, data: dict) -> None:
+        temporary_path = f"{self.storage_file}.{uuid4().hex}.tmp"
+        try:
+            with open(temporary_path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+            os.replace(temporary_path, self.storage_file)
+        finally:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
 
     def _load(self) -> dict:
         if not os.path.exists(self.storage_file):

@@ -2,12 +2,12 @@
 import copy
 import json
 import os
-import re
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from redaction import redact_args, redact_secret, redact_url
 
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
@@ -28,7 +28,7 @@ DEFAULT_BASH_PERMISSIONS = {
         },
         {
             "id": "deny-workspace-escape",
-            "description": "阻止命令访问 backend/tmp 会话目录之外的本地路径",
+            "description": "受限模式阻止命令访问工作目录之外的本地路径；宽松模式不应用此规则",
             "patterns": [
                 r"(?:^|[\s'\"])(?:\.\.[\\/])",
                 r"(?:^|[\s'\"])[A-Za-z]:[\\/]",
@@ -71,7 +71,7 @@ DEFAULT_BASH_PERMISSIONS = {
     "allow": [
         {
             "id": "allow-tmp-development",
-            "description": "允许在当前 backend/tmp 会话目录内进行常见开发、查询和 OpenCLI 操作",
+            "description": "允许常见开发、查询和 OpenCLI 操作；宽松模式额外允许其他常规本地命令",
             "patterns": [
                 r"^(?:python|python3|py|node|npm|npx|opencli|git|rg|grep|dir|type|echo|where|mkdir|uv|pytest|ruff|mypy|radon|pip-audit|cargo|pdftotext|pdfinfo|pandoc|wkhtmltopdf|qpdf|mutool|ffmpeg|tesseract)\b",
                 r"^(?:get-childitem|get-content|set-content|test-path|select-string|copy-item|new-item|get-command|measure-object)\b",
@@ -79,22 +79,6 @@ DEFAULT_BASH_PERMISSIONS = {
         }
     ],
 }
-
-_ENV_ONLY = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
-_BEARER_ENV_ONLY = re.compile(
-    r"^Bearer\s+\$\{[A-Za-z_][A-Za-z0-9_]*\}$",
-    flags=re.IGNORECASE,
-)
-_SENSITIVE_ARG = re.compile(
-    r"(?:api[-_]?key|token|secret|password|credential|authorization|header|auth)",
-    re.I,
-)
-_SENSITIVE_INLINE = re.compile(
-    r"(?:bearer\s+|authorization\s*[:=]|\b(?:token|secret|password|credential)\b|(?:token|secret|api[-_]?key)\s*[:=])",
-    re.I,
-)
-_SENSITIVE_PATH = re.compile(r"(?:token|secret|api[-_]?key|password|credential|auth)", re.I)
-
 
 def _default_config() -> dict[str, Any]:
     return {
@@ -142,66 +126,6 @@ def _merge_permission_defaults(configured: Any) -> dict[str, Any]:
             existing.setdefault("description", default_rule["description"])
         merged[behavior] = rows
     return merged
-
-
-def _public_secret(value: Any) -> str:
-    text = str(value or "")
-    if _ENV_ONLY.fullmatch(text) or _BEARER_ENV_ONLY.fullmatch(text):
-        return text
-    return "***configured***"
-
-
-def _public_url(value: Any) -> str:
-    text = str(value or "")
-    try:
-        parsed = urlsplit(text)
-    except ValueError:
-        return "***configured***"
-    path_parts = []
-    for part in parsed.path.split("/"):
-        if part and (len(part) >= 32 or _SENSITIVE_PATH.search(part)):
-            path_parts.append("***configured***")
-        else:
-            path_parts.append(part)
-    safe_path = "/".join(path_parts)
-    if not parsed.query:
-        netloc = parsed.netloc
-        if "@" in netloc:
-            netloc = f"***configured***@{netloc.rsplit('@', 1)[1]}"
-        fragment = "***configured***" if parsed.fragment else ""
-        return urlunsplit((parsed.scheme, netloc, safe_path, "", fragment))
-    query = urlencode(
-        [(key, _public_secret(item)) for key, item in parse_qsl(parsed.query, keep_blank_values=True)]
-    )
-    netloc = parsed.netloc
-    if "@" in netloc:
-        netloc = f"***configured***@{netloc.rsplit('@', 1)[1]}"
-    fragment = "***configured***" if parsed.fragment else ""
-    return urlunsplit((parsed.scheme, netloc, safe_path, query, fragment))
-
-
-def _public_args(values: Any) -> list[str]:
-    args = [str(value) for value in values] if isinstance(values, list) else []
-    redacted = []
-    redact_next = False
-    for value in args:
-        if redact_next:
-            redacted.append(_public_secret(value))
-            redact_next = False
-            continue
-        if "=" in value:
-            flag, item = value.split("=", 1)
-            if _SENSITIVE_ARG.search(flag):
-                redacted.append(f"{flag}={_public_secret(item)}")
-                continue
-        if _SENSITIVE_INLINE.search(value) or (
-            len(value) >= 32 and re.fullmatch(r"[A-Za-z0-9_./+=:-]+", value)
-        ):
-            redacted.append("***configured***")
-            continue
-        redacted.append(value)
-        redact_next = bool(value.startswith("-") and _SENSITIVE_ARG.search(value))
-    return redacted
 
 
 class ConfigStore:
@@ -275,13 +199,13 @@ class ConfigStore:
         if public and self._legacy_mcp_mode:
             for server in data.get("mcpServers", {}).values():
                 server["headers"] = {
-                    key: _public_secret(value) for key, value in (server.get("headers") or {}).items()
+                    key: redact_secret(value) for key, value in (server.get("headers") or {}).items()
                 }
                 server["env"] = {
-                    key: _public_secret(value) for key, value in (server.get("env") or {}).items()
+                    key: redact_secret(value) for key, value in (server.get("env") or {}).items()
                 }
-                server["url"] = _public_url(server.get("url"))
-                server["args"] = _public_args(server.get("args"))
+                server["url"] = redact_url(server.get("url"))
+                server["args"] = redact_args(server.get("args"))
         return data
 
     def upsert_mcp_server(self, name: str, server: dict[str, Any]) -> None:

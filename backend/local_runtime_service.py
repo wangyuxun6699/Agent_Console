@@ -1,19 +1,32 @@
-"""Local command execution rooted in each chat session's backend/tmp directory."""
+"""Local command execution in a selected folder or a managed session directory."""
 import asyncio
+import locale
 import os
 import signal
 import subprocess
 from pathlib import Path
 
 from ops_store import record_tool_failure
-from runtime_context import current_runtime_context, session_async_lock, session_files_dir
+from runtime_context import (
+    active_workspace_dir,
+    current_permission_mode,
+    current_runtime_context,
+    session_file_lock,
+)
+from sandbox_runtime import SandboxError, run_sandbox_command
 from settings import (
     LOCAL_RUN_COMMAND_MAX_CHARS,
     LOCAL_RUN_OUTPUT_MAX_CHARS,
     LOCAL_RUN_TIMEOUT,
 )
 
-_INTERNAL_DIRS = {".cache", ".npm-cache", ".pycache", "__pycache__"}
+_INTERNAL_DIRS = {".cache", ".npm-cache", ".pycache", "__pycache__", ".git", ".venv", "node_modules", "agent_workspace"}
+_PYTHON_RUNTIME_ENV_VARS = {
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONEXECUTABLE",
+    "UV_INTERNAL__PYTHONHOME",
+}
 
 
 def _snapshot(root: Path, limit: int = 5000) -> dict[str, tuple[int, int]]:
@@ -57,12 +70,13 @@ async def _drain(stream: asyncio.StreamReader, limit: int) -> bytes:
     return bytes(captured)
 
 
-def _local_environment(workspace: Path) -> dict[str, str]:
+def _local_environment(workspace: Path, *, relaxed: bool = False) -> dict[str, str]:
     """Keep normal runtimes available while withholding common credential variables."""
     environment = {
         key: value
         for key, value in os.environ.items()
-        if not any(
+        if key.upper() not in _PYTHON_RUNTIME_ENV_VARS
+        and not any(
             marker in key.upper()
             for marker in ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
         )
@@ -70,16 +84,25 @@ def _local_environment(workspace: Path) -> dict[str, str]:
     workspace_text = str(workspace)
     environment.update(
         {
-            "HOME": workspace_text,
             "TMP": workspace_text,
             "TEMP": workspace_text,
             "TMPDIR": workspace_text,
             "XDG_CACHE_HOME": str(workspace / ".cache"),
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
             "npm_config_cache": str(workspace / ".npm-cache"),
         }
     )
+    if not relaxed:
+        environment["HOME"] = workspace_text
     return environment
+
+
+def _decode_output(data: bytes) -> str:
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return data.decode(locale.getpreferredencoding(False), errors="replace").strip()
 
 
 async def _terminate_process_tree(process) -> None:
@@ -97,7 +120,7 @@ async def _terminate_process_tree(process) -> None:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             await asyncio.wait_for(killer.wait(), timeout=5)
-        except (OSError, asyncio.TimeoutError):
+        except (TimeoutError, OSError):
             pass
     else:
         try:
@@ -111,7 +134,7 @@ async def _terminate_process_tree(process) -> None:
             pass
     try:
         await asyncio.wait_for(process.wait(), timeout=5)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pass
 
 
@@ -134,8 +157,23 @@ async def run_local_command(command: str) -> str:
         return "LOCAL_RUNTIME_ERROR: command is invalid or exceeds the configured limit."
 
     context = current_runtime_context()
-    async with session_async_lock(context.user_id, context.session_id):
-        workspace = session_files_dir(create=True)
+    async with session_file_lock(context.user_id, context.session_id):
+        mode = current_permission_mode()
+        if mode == "sandbox":
+            try:
+                code, output = await run_sandbox_command(
+                    command, timeout=LOCAL_RUN_TIMEOUT, limit=LOCAL_RUN_OUTPUT_MAX_CHARS
+                )
+            except TimeoutError:
+                return _runtime_error("Docker sandbox timed out.", command, "Sandbox timeout.")
+            except SandboxError as exc:
+                return _runtime_error(str(exc), command, "Sandbox input or configuration rejected.")
+            except (OSError, ValueError, RuntimeError):
+                return _runtime_error("Docker sandbox unavailable.", command, "Sandbox failure.")
+            if code:
+                return _runtime_error(output, command, f"Sandbox exited with code {code}.")
+            return output
+        workspace = active_workspace_dir(create=True)
         before = await asyncio.to_thread(_snapshot, workspace)
         process = None
         stdout_task = None
@@ -143,7 +181,7 @@ async def run_local_command(command: str) -> str:
         try:
             kwargs = {
                 "cwd": str(workspace),
-                "env": _local_environment(workspace),
+                "env": _local_environment(workspace, relaxed=mode == "relaxed"),
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.PIPE,
             }
@@ -163,7 +201,7 @@ async def run_local_command(command: str) -> str:
                     process.wait(),
                     timeout=max(1, LOCAL_RUN_TIMEOUT),
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 await _terminate_process_tree(process)
                 await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
                 return _runtime_error(
@@ -175,7 +213,7 @@ async def run_local_command(command: str) -> str:
         except asyncio.CancelledError:
             await _terminate_process_tree(process)
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - always reap a failed local command tree
             await _terminate_process_tree(process)
             return _runtime_error(
                 f"Failed to run command: {exc}",
@@ -193,8 +231,8 @@ async def run_local_command(command: str) -> str:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
-        output = stdout.decode("utf-8", errors="replace").strip()
-        error = stderr.decode("utf-8", errors="replace").strip()
+        output = _decode_output(stdout)
+        error = _decode_output(stderr)
         after = await asyncio.to_thread(_snapshot, workspace)
         changed = sorted(path for path, state in after.items() if before.get(path) != state)
         sections = [f"LOCAL_RUNTIME_EXIT_CODE={process.returncode}"]

@@ -1,3 +1,5 @@
+import os
+os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -17,16 +19,20 @@ from encoding_utils import configure_stdio_encoding
 configure_stdio_encoding()
 
 import api as api_module
-from agent import init_agent_async
+from agent import execute_workflow_step, init_agent_async
+from checkpoint_service import close_checkpoint_service, initialize_checkpoint_service
 from embedding import embedding_service
+import memory_service
 from runtime_catalog_service import refresh_runtime_catalogs
 from settings import MILVUS_DENSE_DIM
+from workspace_transaction import recover_workspace_transactions
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 # 1. 在这里定义 lifespan 上下文管理器
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await asyncio.to_thread(recover_workspace_transactions)
     print("Warming up embedding model...")
     embedding_info = await asyncio.to_thread(embedding_service.warm_up)
     if embedding_info["dim"] != MILVUS_DENSE_DIM:
@@ -49,12 +55,46 @@ async def lifespan(app: FastAPI):
     )
     print("正在初始化主 Agent...")
     await init_agent_async()
+    await initialize_checkpoint_service(execute_workflow_step)
     print("主 Agent 初始化完成，应用启动！")
+
+    # 后台预热 mem0 长期记忆（加载本地 BGE 模型较重），避免首次对话卡顿。
+    # 失败不阻断启动：首次真正使用记忆时仍会按需重试。
+    def _warmup_memory():
+        try:
+            memory_service.init_memory()
+            print("mem0 长期记忆服务已就绪。")
+        except Exception as exc:
+            print(f"[memory] 预热失败，将按需重试: {exc}")
+
+    if memory_service.is_enabled():
+        asyncio.create_task(asyncio.to_thread(_warmup_memory))
     
-    yield
-    
-    # 关闭时清理（目前不需要清理，留空即可）
-    print("应用正在关闭...")
+    try:
+        yield
+    finally:
+        await close_checkpoint_service()
+
+        # 关闭时清理：显式关闭 Milvus 连接，避免进程退出时由于 atexit/GC
+        # 关闭 gRPC 通道而触发 "Cannot invoke RPC on closed channel!"。
+        print("应用正在关闭，释放 Milvus 连接...")
+        milvus_managers = []
+        try:
+            from rag_utils import _milvus_manager
+            milvus_managers.append(_milvus_manager)
+        except Exception:
+            pass
+        try:
+            from routes_documents import milvus_manager
+            milvus_managers.append(milvus_manager)
+        except Exception:
+            pass
+        for manager in milvus_managers:
+            try:
+                manager.close()
+            except Exception:
+                pass
+        print("应用已关闭。")
 
 
 def create_app() -> FastAPI:

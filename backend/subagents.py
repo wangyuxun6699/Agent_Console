@@ -1,14 +1,12 @@
 """Lazy LangChain subagents exposed through explicit loading and delegation tools."""
-import asyncio
-
+from agent_prompt import build_skill_agent_prompt
+from goal_mode import AgentCircuitOpen, AgentCycleLimitMiddleware
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
-
-from agent_prompt import build_skill_agent_prompt
-from tool_instrumentation import instrument_tools
 from settings import AGENT_TOOL_CALL_LIMIT
+from tool_instrumentation import instrument_tools
 
 
 class SkillDelegationRequest(BaseModel):
@@ -55,38 +53,45 @@ def _final_agent_text(result) -> str:
 class SkillAgentRegistry:
     def __init__(self, model):
         self._model = model
-        self._agent = None
-        self._lock = asyncio.Lock()
 
     async def _get_agent(self):
-        if self._agent is not None:
-            return self._agent
-        async with self._lock:
-            if self._agent is not None:
-                return self._agent
-            from core_tools import CORE_TOOLS, REVIEW_TOOLS
-            from skill_service import SKILL_REGISTRY, SKILL_TOOLS
+        from core_tools import CORE_TOOLS, REVIEW_TOOLS
+        from skill_resolver import visible_skill_names
+        from skill_service import SKILL_REGISTRY, SKILL_TOOLS
 
-            tools = [*CORE_TOOLS, *SKILL_TOOLS, *REVIEW_TOOLS]
-            self._agent = create_agent(
-                model=self._model,
-                tools=instrument_tools(tools),
-                system_prompt=build_skill_agent_prompt(SKILL_REGISTRY.catalog()),
-                name="skills_specialist",
-            )
-            return self._agent
+        tools = [*CORE_TOOLS, *SKILL_TOOLS, *REVIEW_TOOLS]
+        catalog = SKILL_REGISTRY.catalog(names=visible_skill_names(SKILL_REGISTRY.names))
+        return create_agent(
+            model=self._model,
+            tools=instrument_tools(tools),
+            middleware=[AgentCycleLimitMiddleware()],
+            system_prompt=build_skill_agent_prompt(catalog),
+            name="skills_specialist",
+        )
 
     async def run(self, task: str) -> str:
         try:
             skill_agent = await self._get_agent()
+            from resource_context import build_workspace_context
+            from runtime_context import current_runtime_context
+
+            messages = [{"role": "user", "content": task}]
+            try:
+                context = current_runtime_context()
+            except RuntimeError:
+                context = None
+            if context is not None:
+                messages.insert(0, build_workspace_context(context.user_id, context.session_id))
             result = await skill_agent.ainvoke(
-                {"messages": [{"role": "user", "content": task}]},
+                {"messages": messages},
                 config={
                     "recursion_limit": AGENT_TOOL_CALL_LIMIT * 2 + 8,
                     "callbacks": [],
                 },
             )
             return _final_agent_text(result)
+        except AgentCircuitOpen:
+            raise
         except Exception as exc:
             return f"SKILL_AGENT_ERROR: Skills 小 Agent 执行失败：{exc}"
 
@@ -97,10 +102,13 @@ class SkillAgentRegistry:
                 "SUBAGENT_ERROR: Unknown subagent. "
                 "Available subagents: skills_specialist"
             )
-        await self._get_agent()
+        from skill_resolver import visible_skill_names
+        from skill_service import SKILL_REGISTRY
+        names = visible_skill_names(SKILL_REGISTRY.names)
         return (
             "Loaded subagent: skills_specialist. It can load skills on demand, "
-            "use the five core tools, review commands, and return a specialist result."
+            "use the five core tools, review commands, and return a specialist result. "
+            f"Visible skills: {', '.join(names) or '(none)'}."
         )
 
 

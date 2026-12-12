@@ -1,27 +1,21 @@
 """LangGraph RAG orchestration."""
-from langchain.chat_models import init_chat_model
+from chat_models import build_chat_model
+from event_stream import emit_rag_step
 from langgraph.graph import END, StateGraph
-
 from query_expansion import generate_hypothetical_document, step_back_expand
 from rag_expanded import retrieve_expanded
-from rag_state import GRADE_PROMPT, GradeDocuments, RAGState, RewriteStrategy, empty_rag_state, format_docs
+from rag_state import (
+    GRADE_PROMPT,
+    RAGState,
+    RewriteStrategy,
+    empty_rag_state,
+    format_docs,
+)
 from rag_utils import retrieve_documents
-from settings import CHAT_API_KEY, CHAT_BASE_URL, CHAT_MODEL, GRADE_MODEL
-from tools import emit_rag_step
+from settings import CHAT_API_KEY, CHAT_MODEL, GRADE_MODEL
 
 _grader_model = None
 _router_model = None
-
-
-def _build_model(model_name: str = CHAT_MODEL, temperature: float = 0):
-    return init_chat_model(
-        model=model_name,
-        model_provider="deepseek",
-        api_key=CHAT_API_KEY,
-        base_url=CHAT_BASE_URL,
-        temperature=temperature,
-        stream_usage=True,
-    )
 
 
 def _get_grader_model():
@@ -29,7 +23,7 @@ def _get_grader_model():
     if not CHAT_API_KEY or not GRADE_MODEL:
         return None
     if _grader_model is None:
-        _grader_model = _build_model(GRADE_MODEL)
+        _grader_model = build_chat_model(GRADE_MODEL)
     return _grader_model
 
 
@@ -38,7 +32,7 @@ def _get_router_model():
     if not CHAT_API_KEY or not CHAT_MODEL:
         return None
     if _router_model is None:
-        _router_model = _build_model()
+        _router_model = build_chat_model()
     return _router_model
 
 
@@ -48,14 +42,18 @@ def retrieve_initial(state: RAGState) -> RAGState:
     retrieved = retrieve_documents(query, top_k=5)
     results = retrieved.get("docs", [])
     meta = retrieved.get("meta", {})
-    emit_rag_step("🧱", "三级分块检索", f"叶子层 L{meta.get('leaf_retrieve_level', 3)} 召回，候选 {meta.get('candidate_k', 0)}")
-    emit_rag_step(
-        "🧩",
-        "Auto-merging 合并",
-        f"启用: {bool(meta.get('auto_merge_enabled'))}，应用: {bool(meta.get('auto_merge_applied'))}",
-    )
-    emit_rag_step("✅", f"检索完成，找到 {len(results)} 个片段", f"模式: {meta.get('retrieval_mode', 'hybrid')}")
+    if meta.get("retrieval_mode") == "failed":
+        emit_rag_step("⚠️", "知识库检索不可用，已停止查询改写", meta.get("retrieval_error") or "")
+    else:
+        emit_rag_step("🧱", "三级分块检索", f"叶子层 L{meta.get('leaf_retrieve_level', 3)} 召回，候选 {meta.get('candidate_k', 0)}")
+        emit_rag_step(
+            "🧩",
+            "Auto-merging 合并",
+            f"启用: {bool(meta.get('auto_merge_enabled'))}，应用: {bool(meta.get('auto_merge_applied'))}",
+        )
+        emit_rag_step("✅", f"检索完成，找到 {len(results)} 个片段", f"模式: {meta.get('retrieval_mode', 'hybrid')}")
     rag_trace = {
+        **meta,
         "tool_used": True,
         "tool_name": "search_knowledge_base",
         "query": query,
@@ -65,31 +63,26 @@ def retrieve_initial(state: RAGState) -> RAGState:
         "retrieval_stage": "initial",
         "grade_model": GRADE_MODEL,
     }
-    for key in [
-        "rerank_enabled", "rerank_applied", "rerank_model", "rerank_endpoint", "rerank_error",
-        "retrieval_mode", "candidate_k", "leaf_retrieve_level", "auto_merge_enabled",
-        "auto_merge_applied", "auto_merge_threshold", "auto_merge_replaced_chunks",
-        "auto_merge_steps", "candidate_count",
-    ]:
-        rag_trace[key] = meta.get(key)
     return {"query": query, "docs": results, "context": format_docs(results), "rag_trace": rag_trace}
 
 
 def grade_documents_node(state: RAGState) -> RAGState:
+    if (state.get("rag_trace") or {}).get("retrieval_mode") == "failed":
+        return _grade_update(state, "unavailable", "unavailable")
     if not state.get("docs"):
         emit_rag_step("⚠️", "未检索到片段，准备改写查询")
         return _grade_update(state, "no_docs", "rewrite_question")
     emit_rag_step("📊", "正在评估文档相关性...")
     grader = _get_grader_model()
     if not grader:
-        return _grade_update(state, "unknown", "rewrite_question")
+        return _grade_update(state, "unknown", "generate_answer")
     prompt = (
         GRADE_PROMPT.format(question=state["question"], context=state.get("context", ""))
         + "\nReturn exactly one word: yes or no."
     )
     try:
         response = grader.invoke([{"role": "user", "content": prompt}])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - grading failures retain original evidence
         emit_rag_step("!", "Document grading failed; using retrieved chunks", str(exc)[:180])
         return _grade_update(state, "error", "generate_answer", str(exc))
     content = getattr(response, "content", response)
@@ -136,7 +129,7 @@ def _choose_strategy(question: str) -> str:
     try:
         decision = router.with_structured_output(RewriteStrategy).invoke([{"role": "user", "content": prompt}])
         return decision.strategy
-    except Exception:
+    except Exception:  # noqa: BLE001 - provider failures use a deterministic fallback
         return "step_back"
 
 
@@ -181,7 +174,7 @@ def build_rag_graph():
     graph.add_conditional_edges(
         "grade_documents",
         lambda state: state.get("route"),
-        {"generate_answer": END, "rewrite_question": "rewrite_question"},
+        {"generate_answer": END, "unavailable": END, "rewrite_question": "rewrite_question"},
     )
     graph.add_edge("rewrite_question", "retrieve_expanded")
     graph.add_edge("retrieve_expanded", END)
