@@ -13,7 +13,7 @@ Agent Console 是一个面向本地可信环境的 LangChain 多 Agent + RAG 工
 | 同一批任务是否值得拆步骤？ | 24 组短任务配对，直接执行正确交付 22 次，工作流 20 次。两条路径 P50 分别为 1.51 秒和 10.70 秒。 | [模型评测](evals/README.md#真实模型配对试验) |
 | 早期约束和跨会话记忆仍然可见吗？ | 有损摘要下的原文可见数从 1/7 提高到 6/7，本地记忆注入符合预期 11/11。 | [记忆实验](evals/MEMORY.md) |
 | 模型能否自行批准一次外部操作？ | 需要审批的工具在没有有效通道时拒绝执行，Docker 模式禁用 MCP 并对命令使用临时副本。 | [审批测试](backend/tests/test_tool_approvals.py) · [容器实验](evals/ISOLATION.md) |
-| 前五名能找齐回答需要的全部证据吗？ | 将 5 份项目技术文档通过上传接口切成 91 个叶块。24 道有答案题中，纯向量找齐 21 道，混合检索 22 道，混合加父块 23 道。另列 8 道无答案题。 | [原文与实验设置](evals/manuals/README.md) · [32 题逐题对照](evals/manuals/RANKS.md) |
+| 前五名能找齐回答需要的全部证据吗？ | 将 5 份项目技术文档通过上传接口切成 91 个叶块。24 道有答案题中，纯向量找齐 21 道，混合检索 22 道，混合加父块 23 道。另列 8 道无答案题。 | [LangSmith 实测](#langsmith-检索评测) · [32 题逐题对照](evals/manuals/RANKS.md) |
 | 稀疏编码升级带来多大变化？ | 本地 BGE-M3 和 Milvus，45 道有答案的合成题中，Hit@5 稀疏单路 23 → 36，混合 42 → 44，dense 单路 45。 | [60 道原题、入库原文与排名](evals/retrieval/README.md) · [问题 CSV](evals/retrieval/questions.csv) · [语料 TXT](evals/retrieval/synthetic.txt) |
 
 交付实验使用固定候选衡量规则的拦截能力。检索实验分别报告前五名中至少命中一段和找齐全部标注证据的题数。实验没有评价最终回答的正确性。
@@ -39,6 +39,7 @@ Agent Console 是一个面向本地可信环境的 LangChain 多 Agent + RAG 工
 - [安全边界](#安全边界)
 - [常见问题与排障](#常见问题与排障)
 - [开发与测试](#开发与测试)
+  - [LangSmith 检索评测](#langsmith-检索评测)
 
 ## 核心亮点
 
@@ -134,7 +135,7 @@ MODEL_PRICES_PER_MILLION='{"deepseek-v4-flash":{"input":1.23,"output":4.56}}'
 
 `backend/session_resources.py` 持久化会话资源配置。`skill_resolver.py` 计算本轮可见的 Skill，`memory_scope.py` 计算 mem0 namespace，`resource_context.py` 组装本轮模型上下文。对话历史仍由 `ConversationStorage` 按 `user_id/session_id` 保存。
 
-会话配置保存在 `data/session_resources.json`。配置中心可设置项目 ID、会话 Skill 清单、记忆读取范围和默认写入范围。`skills: null` 表示继承安装目录及用户/项目默认绑定，空数组表示禁用全部 Skill。用户与项目的 Skill 覆盖规则保存在 `data/skill_bindings.json`；按用户 → 项目 → 会话的顺序解析，项目绑定使用同一用户内的项目 ID。Skill 正文仍在调用 `load_skill` 时才加载，`read_skill_resource` 也会再次检查当前会话的可见清单。切换会话配置后，下一轮从持久化的用户/助手消息重新组装资源上下文；工作流检查点只保留原始会话历史，规划和执行步骤会重新解析资源。此前助手的回答或对话摘要可能已经包含旧资源的信息，要求严格切换时应新建会话。
+会话配置保存在 `data/session_resources.json`。配置中心可设置项目 ID、会话 Skill 清单、记忆读取范围和默认写入范围。`skills: null` 表示继承安装目录及用户/项目默认绑定，空数组表示禁用全部 Skill。用户与项目的 Skill 覆盖规则保存在 `data/skill_bindings.json`；按用户 → 项目 → 会话的顺序解析，项目绑定使用同一用户内的项目 ID。Skill 正文仍在调用 `load_skill` 时才加载，`read_skill_resource` 也会再次检查当前会话的可见清单。切换会话配置后，下一轮从持久化的用户/助手消息重新组装资源上下文；工作流的 `history` 字段保存本轮历史视图，规划和执行步骤会重新解析资源。此前助手的回答或对话摘要可能已经包含旧资源的信息，要求严格切换时应新建会话。
 
 主要 API：
 
@@ -344,7 +345,7 @@ sequenceDiagram
     A->>M: search_scoped_context 仅检索授权范围
     M-->>A: 带来源的相关记忆（仅本轮注入）
     alt 简单问答（未命中多步骤门控）
-        A->>T: create_agent 循环（历史 + 当前消息）
+        A->>T: create_agent 按会话恢复上下文并处理新消息
         loop 工具调用（上限 AGENT_TOOL_CALL_LIMIT）
             T-->>A: tool_step / rag_step 事件
         end
@@ -373,28 +374,32 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    A[用户输入 与 session_id] --> B[_prepare_messages]
+    A[用户和会话 ID] --> B[读取原始对话]
     B --> C{历史超过 50 条或含本轮请求超过 50000 字符}
-    C -->|是| D[最早消息摘要后拼接近期消息]
-    C -->|否| E[保留完整历史]
-    D --> F[build_resource_context 解析 Skill 与记忆]
+    C -->|是| D[摘要和用户约束摘录 + 近期对话]
+    C -->|否| E[完整历史]
+    D --> F{本轮执行方式}
     E --> F
-    F --> G{_should_plan_execute}
-    G -->|否| H[create_agent 直接调用 带历史]
-    G -->|是| I[initial_workflow_state 携带 history]
-    I --> J[规划器与每个步骤执行器 均读取 history]
-    H --> K[_persist_response 保存 历史+当前+回答]
-    J --> K
-    K --> L[下一轮 ConversationStorage.load 重载]
+    F -->|普通聊天| G{检查点与历史视图一致}
+    G -->|是| H[沿用 thread_id 只提交新消息]
+    G -->|否| I[用历史视图和新消息重建线程]
+    H --> J[主 Agent 通过动态提示读取本轮资源]
+    I --> J
+    F -->|Goal 或直接验收| J
+    F -->|工作流| K[按 run_id 保存进度 每步重新解析资源]
+    J --> L[保存原始请求和最终回复]
+    K --> L
     L --> B
 ```
 
-要点：
+[主 Agent](backend/agent_factory.py) 通过 LangChain [create_agent](https://docs.langchain.com/oss/python/langchain/agents) 配置[短期记忆](https://docs.langchain.com/oss/python/langchain/short-term-memory) 和[运行时上下文](https://docs.langchain.com/oss/python/langchain/context-engineering)。客户端继续传 `user_id` 和 `session_id`，无需管理检查点。
 
-- **历史持久化**：`ConversationStorage` 只保存真实对话轮次（用户 + 助手）；`build_resource_context` 注入的 Skill 目录和记忆只用于当前模型调用，不随历史落库。
-- **记忆分流**：每轮都会进入当前会话历史；有长期价值的用户消息另由后台任务写入当前会话配置的默认记忆范围。
-- **历史压缩**　简单问答使用本轮整理的消息，工作流把同一份历史视图序列化进 `WorkflowState.history`，供规划器和步骤执行器读取。历史超过 50 条，或连同本轮请求序列化后超过 50,000 字符时，模型视图会用摘要替代早期消息。原始对话仍保留，摘要可能遗漏细节。
-- **工具轨迹**：核心工具、MCP、知识库检索、Skill/子代理调用都经 `tool_instrumentation.py` 包装成 `tool_step` / `rag_step` 事件推送 SSE，前端据此叠加渲染“检索与调用轨迹”。
+- **连续对话**　`/chat` 与 `/chat/stream` 共用 [SessionAgent](backend/chat_sessions.py)。服务端根据两个 ID 生成 `chat:` 开头的 `thread_id`。检查点与本轮历史的角色、内容和顺序一致时，只向 Agent 传入新增消息。模型仍能看到之前的对话。
+- **历史与恢复**　`ConversationStorage` 保存完整对话和回复元数据。`InMemorySaver` 在普通聊天结束时保存对话历史视图和最终回复，最多保留 32 个空闲会话。重启、淘汰、历史修订或摘要变化后，从持久化历史重建。删除会话会清理对应线程。流式调用失败或中途取消时，未完成的回答不会成为下轮上下文。
+- **临时资源**　工作目录、权限、Skill 目录和按范围召回的 mem0 记忆通过 `context_schema=SessionContext` 传入。`@dynamic_prompt` 在模型调用时注入这些信息，`@after_agent` 在保存普通聊天检查点前去掉工具中间消息。助手主动引用的内容仍会随回复保存。
+- **长对话和任务**　历史超过 50 条，或连同本轮请求序列化后超过 50,000 字符时，沿用增量摘要、用户原话摘录和近期消息。Goal 续轮和直接验收使用各自的执行记录。工作流将历史视图存入 `WorkflowState.history`，用独立的 `run_id` 和 SQLite 检查点恢复。任务的最终回复会进入后续对话。
+
+在项目根目录执行 `python -B -m unittest discover -s backend/tests -p "test_chat_sessions.py" -v`，可用离线模型通过 FastAPI 路由验证多轮对话、会话隔离、历史恢复、资源切换和异常清理。
 
 ## OpenCLI Skill 详解
 
@@ -511,6 +516,7 @@ Windows 下 URL 中的 `&` 是 `cmd.exe` 的命令分隔符；通过 Bash 执行
 | --- | --- |
 | `backend/agent.py` | 维护主 Agent 生命周期与会话锁，选择运行路径，共用普通和流式聊天的准备、收尾流程。 |
 | `backend/agent_factory.py` | 装配模型、工具、中间件和规划器可见的工具目录。 |
+| `backend/chat_sessions.py` | 生成对话线程 ID，管理短期检查点，通过动态提示注入本轮资源。 |
 | `backend/chat_turn.py` | 保存单轮输入和结果，执行直接调用、Goal 及工作流步骤，聚合验收证据。 |
 | `backend/chat_stream.py` | 将模型片段、工具进度及工作流更新转成 SSE，连接结束时回收后台任务。 |
 | `backend/chat_history.py` | 转换消息角色、写入原始历史与回复元数据，异步提交长期记忆。 |
@@ -1018,6 +1024,29 @@ uv run uvicorn backend.app:app --host 127.0.0.1 --port 8080
 FastAPI 默认 8080，Milvus 19530/9091，Attu 8083，MinIO 9008/9081。可以修改宿主端口映射，但 `.env` 中的 `MILVUS_PORT` 必须与实际暴露的 gRPC 端口一致。
 
 ## 开发与测试
+
+### LangSmith 检索评测
+
+用 LangSmith Python SDK 0.7.22 的 `Client.evaluate` 运行同一组 [32 道题](evals/manuals/cases.json)。本次通过 FastAPI 上传 [5 份技术文档](evals/manuals/README.md#五份原文)，在本地 BGE-M3 与 Milvus 上检索 91 个叶块。三种策略共 **96 次检索、432 项评分**。三组实验已从 LangSmith 回读并逐项校验，结果与两轮本地实测一致。可查看 [汇总 JSON](evals/langsmith_results.json)，或用 [评分器](evals/ls_metrics.py) 和归档排名离线复算。
+
+| 方法 | Hit@5 | 全部证据找齐 | 逐题证据召回率均值 | 平均返回字符数 | 缺证据的题号 |
+|---|---:|---:|---:|---:|---|
+| 纯向量 | 24/24 | 21/24 | 93.75% | 968.0 | M02、M04、M06 |
+| 混合检索 | 24/24 | 22/24 | 95.83% | 1079.9 | M04、M07 |
+| 混合检索加父块 | 24/24 | 23/24 | 97.92% | 1831.2 | M04 |
+
+**同样是 100% 命中，为什么仍有漏检？** [M04](evals/manuals/RANKS.md#双证据) 同时问版本何时切换、排障时检查哪个文件。三种策略都找到了版本指针，却都漏掉了 [`data/parent_chunks.json`](evals/manuals/troubleshooting.txt#L37)。这道题的 Hit@5 为 1，完整覆盖为 0，证据召回率为 50%。
+
+父块合并让 [M07](evals/manuals/RANKS.md#双证据) 多找到一条内存限制，代价是平均返回字符数比混合检索增加约 70%。前三项指标按 24 道可答题统计，字符数按全部 32 题统计。另 8 道无答案题在三种策略下都返回了候选。实验未生成回答，不能据此推断回答准确率或拒答率。
+
+```powershell
+# 使用已安装项目依赖的 Python，无需密钥、向量库或模型
+python -B evals/bench_langsmith.py
+# 重建本地临时索引并重新检索，需要缓存的 BGE-M3 和 Milvus
+python -B evals/bench_langsmith.py --live
+```
+
+[查看逐题证据和排名](evals/manuals/RANKS.md) · [复现实验、导出 JSONL 与可选的云端回读验证](evals/LANGSMITH.md)
 
 ### 可复现回归
 
